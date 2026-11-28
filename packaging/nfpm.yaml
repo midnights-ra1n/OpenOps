@@ -1,0 +1,37 @@
+# Un seul fichier pour le .deb (Debian, Ubuntu) et le .rpm (RHEL, AlmaLinux, Rocky).
+# Lancé depuis la racine du dépôt par la CI : VERSION=0.1.0 nfpm package -f packaging/nfpm.yaml -p deb
+name: openops
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: OpenOps <openops@localhost>
+description: |
+  Déploie des playbooks Ansible (dossier local, GitHub, Forgejo) et suit chaque hôte.
+  Interface web sur http://127.0.0.1:8077, service systemd « openops ».
+homepage: https://github.com/midnights-ra1n/OpenOps
+license: MIT
+
+contents:
+  - src: server/target/x86_64-unknown-linux-musl/release/openops
+    dst: /usr/bin/openops
+    file_info: { mode: 0755 }
+  - src: packaging/openops.service
+    dst: /usr/lib/systemd/system/openops.service
+  - src: packaging/openops.env
+    dst: /etc/openops/openops.env
+    type: config|noreplace
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+
+# Ansible installé d'office avec le paquet, par le gestionnaire de la distribution.
+overrides:
+  deb:
+    depends: ["ansible-core (>= 2.12) | ansible (>= 4)", git, openssh-client, passwd, util-linux]
+    recommends: [sshpass]
+  rpm:
+    depends: [ansible-core, git-core, openssh-clients, shadow-utils, util-linux]
+    recommends: [sshpass]

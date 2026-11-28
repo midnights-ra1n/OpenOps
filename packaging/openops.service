@@ -1,0 +1,18 @@
+[Unit]
+Description=OpenOps : déploiement de playbooks Ansible
+Documentation=https://github.com/midnights-ra1n/OpenOps
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=openops
+Group=openops
+Environment=OPENOPS_DATA=/var/lib/openops/data
+EnvironmentFile=-/etc/openops/openops.env
+ExecStart=/usr/bin/openops
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

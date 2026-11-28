@@ -1,0 +1,182 @@
+//! Hôtes, inventaire généré, test de connexion, variables d'environnement.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use rusqlite::params;
+use serde_json::{Map, Value, json};
+
+use crate::{Bad, Get, R, Row, data, log, lossy, now, one, q, st, x};
+
+pub const PLUGIN: &str = include_str!("openops_events.py");
+
+re!(HOST_NAME, r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$");
+re!(GROUP, r"^[A-Za-z_][A-Za-z0-9_]*$");
+re!(pub ENV_NAME, r"^[A-Za-z_][A-Za-z0-9_]*$");
+
+/// Environnement d'ansible : celui du serveur, surchargé par les variables enregistrées dans OpenOps.
+pub fn run_env() -> R<Vec<(String, String)>> {
+    let mut env: Vec<(String, String)> =
+        q("select name, value from env", params![])?.iter().map(|r| (r.s("name").into(), r.s("value").into())).collect();
+    for (k, v) in [("ANSIBLE_NOCOLOR", "1"), ("ANSIBLE_FORCE_COLOR", "0"), ("ANSIBLE_RETRY_FILES_ENABLED", "0"), ("PYTHONUNBUFFERED", "1")] {
+        env.push((k.into(), v.into()));
+    }
+    Ok(env)
+}
+
+/// « ansible [core 2.16.3] », lu une fois ; None si ansible n'est pas installé.
+pub fn ansible_version() -> Option<String> {
+    static V: OnceLock<Option<String>> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut c = Command::new("ansible-playbook");
+        c.arg("--version");
+        let out = crate::run(c, 30, "").ok().filter(|o| o.status.success())?;
+        lossy(&out.stdout).lines().next().map(|l| l.replace("ansible-playbook", "ansible").trim().to_string())
+    })
+    .clone()
+}
+
+/// Clé publique SSH de l'utilisateur qui fait tourner OpenOps : à copier dans authorized_keys des hôtes.
+pub fn ssh_key() -> String {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+        .iter()
+        .find_map(|f| fs::read_to_string(home.join(".ssh").join(f)).ok())
+        .map(|k| k.trim().to_string())
+        .unwrap_or_default()
+}
+
+pub fn save_host(b: &Value) -> R {
+    let [name, address, user, key_file] = ["name", "address", "user", "key_file"].map(|k| st(b.get(k)).trim().to_string());
+    let groups_raw = st(b.get("groups"));
+    let groups: Vec<&str> = groups_raw.split(',').map(str::trim).filter(|g| !g.is_empty()).collect();
+    let port = int_field(b, "port", 22)?;
+    need!(HOST_NAME.is_match(&name), "Nom invalide : lettres, chiffres, point, tiret ou souligné");
+    need!(!address.is_empty() && !address.contains(char::is_whitespace), "Adresse requise, sans espace");
+    re!(USER, r"^[\w.@-]+$");
+    need!(user.is_empty() || USER.is_match(&user), "Utilisateur invalide");
+    need!(!key_file.chars().any(|c| (c as u32) < 0x20), "Chemin de clé invalide");
+    need!(0 < port && port < 65536, "Port invalide");
+    need!(
+        groups.iter().all(|g| GROUP.is_match(g) && *g != "all" && *g != "ungrouped"),
+        "Groupe invalide : lettres, chiffres et souligné, ni « all » ni « ungrouped »"
+    );
+    let (vars, notes, groups) = (st(b.get("vars")), st(b.get("notes")), groups.join(","));
+    let id = int_field(b, "id", 0)?;
+    if id != 0 {
+        x(
+            "update hosts set name = ?, address = ?, port = ?, user = ?, key_file = ?, groups = ?, vars = ?, notes = ? where id = ?",
+            params![name, address, port, user, key_file, groups, vars, notes, id],
+        )?;
+        log("info", format!("Hôte modifié : {name} ({address}:{port})"));
+        return Ok(json!({"id": id}));
+    }
+    let id = x(
+        "insert into hosts (name, address, port, user, key_file, groups, vars, notes) values (?, ?, ?, ?, ?, ?, ?, ?)",
+        params![name, address, port, user, key_file, groups, vars, notes],
+    )?;
+    log("info", format!("Hôte ajouté : {name} ({address}:{port})"));
+    Ok(json!({"id": id}))
+}
+
+fn int_field(b: &Value, k: &str, default: i64) -> R<i64> {
+    crate::int(b.get(k), default)
+}
+
+pub fn delete_host(hid: i64) -> R {
+    if let Some(h) = one("select name from hosts where id = ?", params![hid])? {
+        x("delete from hosts where id = ?", params![hid])?;
+        log("info", format!("Hôte supprimé : {}", h.s("name")));
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// Inventaire JSON + host_vars/ à côté. Pas d'ansible_user : les playbooks choisissent leur utilisateur.
+pub fn write_inventory(d: &Path, hosts: &[Row]) -> R<PathBuf> {
+    fs::create_dir_all(d.join("host_vars"))?;
+    let (mut all, mut children) = (Map::new(), Map::new());
+    for h in hosts {
+        let name = h.s("name");
+        let mut hv = json!({"ansible_host": h.s("address"), "ansible_port": h.i("port")});
+        if !h.s("key_file").is_empty() {
+            hv["ansible_ssh_private_key_file"] = json!(h.s("key_file"));
+        }
+        all.insert(name.into(), hv);
+        for g in h.s("groups").split(',').filter(|g| !g.is_empty()) {
+            children.entry(g).or_insert_with(|| json!({"hosts": {}}))["hosts"][name] = Value::Null;
+        }
+        if !h.s("vars").trim().is_empty() {
+            fs::write(d.join("host_vars").join(format!("{name}.yml")), h.s("vars"))?; // YAML brut, lu par Ansible
+        }
+    }
+    let inv = d.join("inventory.json");
+    fs::write(&inv, serde_json::to_string_pretty(&json!({"all": {"hosts": all, "children": children}}))?)?;
+    Ok(inv)
+}
+
+/// Résultat de l'hôte `name` dans un fichier d'évènements du plugin.
+pub fn host_event(events: &str, name: &str) -> Option<Value> {
+    events.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["e"] == "host" && e["host"] == name)
+}
+
+pub fn test_host(hid: i64) -> R {
+    let h = one("select * from hosts where id = ?", params![hid])?.ok_or_else(|| Bad("Hôte introuvable".into()))?;
+    let d = data().join("checks").join(hid.to_string());
+    let _ = fs::remove_dir_all(&d);
+    let inv = write_inventory(&d, std::slice::from_ref(&h))?;
+    fs::create_dir_all(d.join("callback_plugins"))?;
+    fs::write(d.join("callback_plugins/openops_events.py"), PLUGIN)?;
+    let mut c = Command::new("ansible");
+    c.current_dir(&d)
+        .args(["all", "-i"])
+        .arg(&inv)
+        .args(["-m", "ansible.builtin.setup", "-a", "gather_subset=!all"])
+        // forme « --opt=valeur » : une valeur qui commence par « -o » serait lue comme une option
+        .arg("--ssh-common-args=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10")
+        .envs(run_env()?)
+        .env("ANSIBLE_LOAD_CALLBACK_PLUGINS", "1")
+        .env("ANSIBLE_CALLBACK_PLUGINS", d.join("callback_plugins"))
+        .env("OPENOPS_EVENTS", d.join("events.jsonl"));
+    if !h.s("user").is_empty() {
+        c.args(["-u", h.s("user")]);
+    }
+    let out = crate::run(c, 120, "Délai de 2 minutes dépassé");
+    let ev = host_event(&fs::read_to_string(d.join("events.jsonl")).unwrap_or_default(), h.s("name"));
+    let _ = fs::remove_dir_all(&d);
+    let msg = |e: &Value| json!({"msg": e["msg"].as_str().unwrap_or_default()});
+    let (status, info) = match (out, ev) {
+        (Err(e), _) => ("failed", json!({"msg": e.0})),
+        (_, Some(e)) if e["status"] == "ok" || e["status"] == "changed" => ("ok", e["facts"].clone()),
+        (_, Some(e)) if e["status"] == "unreachable" => ("unreachable", msg(&e)),
+        (_, Some(e)) => ("failed", msg(&e)),
+        (Ok(o), None) => {
+            let err = lossy(&o.stderr);
+            ("failed", json!({"msg": err.trim().lines().last().unwrap_or("Réponse illisible d’ansible")}))
+        }
+    };
+    let info = if info.is_object() { info } else { json!({}) };
+    x("update hosts set check_status = ?, check_info = ?, checked_at = ? where id = ?", params![status, info.to_string(), now(), hid])?;
+    let detail = info["os"].as_str().or(info["msg"].as_str()).unwrap_or_default();
+    log(if status == "ok" { "info" } else { "warn" }, format!("Test de connexion {} : {status} {detail}", h.s("name")));
+    let mut res = json!({"status": status});
+    res.as_object_mut().unwrap().extend(info.as_object().cloned().unwrap_or_default());
+    Ok(res)
+}
+
+// ---------- Environnement ----------
+
+pub fn save_env(b: &Value) -> R {
+    let (name, value) = (st(b.get("name")).trim().to_string(), st(b.get("value")));
+    need!(ENV_NAME.is_match(&name), "Nom invalide : lettres, chiffres et souligné");
+    need!(!value.is_empty(), "Valeur requise");
+    x("insert into env (name, value) values (?, ?) on conflict (name) do update set value = excluded.value", params![name, value])?;
+    log("info", format!("Variable d'environnement enregistrée : {name}")); // jamais la valeur
+    Ok(json!({"ok": true}))
+}
+
+pub fn delete_env(name: &str) -> R {
+    x("delete from env where name = ?", params![name])?;
+    log("info", format!("Variable d'environnement supprimée : {name}"));
+    Ok(json!({"ok": true}))
+}

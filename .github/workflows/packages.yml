@@ -1,0 +1,122 @@
+# Compile OpenOps (interface React embarquée dans le binaire Rust, plugin Python inclus) et produit
+# un .deb (Debian, Ubuntu) et un .rpm (RHEL, AlmaLinux, Rocky) qui installent Ansible d'office.
+# Chaque push sur la branche stable : paquets installés et testés dans chaque distribution, puis release
+# vMAJEUR.MINEUR.N publiée (MAJEUR.MINEUR lus dans server/Cargo.toml, N incrémenté à chaque release).
+name: Paquets
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# stable : les runs passent l'un après l'autre (jamais deux releases avec le même numéro) ;
+# ailleurs, un nouveau push annule le run précédent.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/stable' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Interface React
+        working-directory: web
+        run: npm ci && npm test && npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: musl (binaire statique) et Ansible (tests)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools ansible-core
+      - name: Tests du serveur
+        working-directory: server
+        run: cargo test --target x86_64-unknown-linux-musl
+
+      - name: Version
+        id: version
+        run: |
+          CARGO="$(grep -m1 '^version' server/Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/heads/stable ]]; then
+            # Release suivante : dernier tag vMAJEUR.MINEUR.N du dépôt + 1 (v0.1.0 s'il n'y en a pas)
+            BASE="${CARGO%.*}"
+            LAST="$(git ls-remote --tags --refs origin | sed -n "s|.*refs/tags/v${BASE//./\\.}\.\([0-9][0-9]*\)$|\1|p" | sort -n | tail -1)"
+            VERSION="$BASE.$(( ${LAST:--1} + 1 ))"
+            sed -i "0,/^version = .*/s//version = \"$VERSION\"/" server/Cargo.toml
+          else
+            VERSION="$CARGO~dev.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Binaire statique (musl, toutes distributions)
+        working-directory: server
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Paquets .deb et .rpm
+        run: |
+          curl -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.48.0/nfpm_2.48.0_Linux_x86_64.tar.gz | tar -xz nfpm
+          mkdir dist
+          ./nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+          ./nfpm package -f packaging/nfpm.yaml -p rpm -t dist/
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paquets
+          path: |
+            dist/*
+            packaging/smoke.sh
+
+  install:
+    # Installation réelle (dépendances comprises) puis un vrai playbook, dans chaque distribution
+    if: github.ref == 'refs/heads/stable' || github.event_name == 'workflow_dispatch'
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian:12, debian:13, ubuntu:22.04, ubuntu:24.04, almalinux:8, almalinux:9, almalinux:10, rockylinux/rockylinux:9]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: paquets
+      - name: Installe le paquet
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ./dist/openops_*.deb curl
+          else
+            dnf install -y ./dist/openops-*.rpm && (command -v curl >/dev/null || dnf install -y curl)
+          fi
+      - name: Déploiement de test
+        run: sh packaging/smoke.sh
+
+  release:
+    if: github.ref == 'refs/heads/stable' && github.event_name == 'push'
+    needs: [build, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: paquets
+      - name: Release GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "OpenOps $TAG" --generate-notes --latest

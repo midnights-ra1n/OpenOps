@@ -1,0 +1,20 @@
+[package]
+name = "openops"
+version = "0.1.0"
+edition = "2024"
+description = "Déploie tes playbooks Ansible (dossier local, GitHub, Forgejo) et suit chaque hôte"
+license = "MIT"
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rust-embed = "8"
+serde_json = { version = "1", features = ["preserve_order"] }
+shlex = "1"
+tiny_http = "0.12"
+
+[profile.release]
+strip = true
+lto = true

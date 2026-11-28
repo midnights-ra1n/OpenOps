@@ -1,0 +1,7 @@
+data/
+__pycache__/
+.DS_Store
+server/target/
+web/node_modules/
+web/dist/
+dist/
