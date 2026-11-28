@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- OpenOps : deux unités de baie, le voyant du haut allumé (le jaune = ce qui tourne) -->
+  <rect width="24" height="24" rx="5" fill="#16181C"/>
+  <g transform="translate(1.68 1.68) scale(.86)">
+    <rect x="2" y="2.5" width="20" height="8.5" rx="2" fill="#E8EAED"/>
+    <rect x="5" y="5.75" width="7" height="2" rx="1" fill="#16181C"/>
+    <circle cx="17" cy="6.75" r="2.9" fill="#FFC700" stroke="#16181C" stroke-width="1.1"/>
+    <rect x="2" y="13" width="20" height="8.5" rx="2" fill="#E8EAED"/>
+    <rect x="5" y="16.25" width="7" height="2" rx="1" fill="#16181C"/>
+    <circle cx="17" cy="17.25" r="1.9" fill="#868C95"/>
+  </g>
+</svg>
