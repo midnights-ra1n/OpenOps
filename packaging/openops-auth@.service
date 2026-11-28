@@ -1,0 +1,13 @@
+[Unit]
+Description=OpenOps : vérification d'un mot de passe Linux
+
+[Service]
+# Root pour lire /etc/shadow via PAM ; une connexion = une vérification, puis le processus s'arrête.
+# python3, ou platform-python sur RHEL 8 où python3 n'est pas installé d'office
+ExecStart=/bin/sh -c 'exec "$$(command -v python3 || echo /usr/libexec/platform-python)" -I /usr/lib/openops/openops_pam.py'
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=30
+NoNewPrivileges=true
+PrivateTmp=true

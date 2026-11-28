@@ -1,5 +1,5 @@
 //! OpenOps : déploie les playbooks Ansible de tes sources (dossier local, GitHub, Forgejo) et suit chaque hôte.
-//! Un binaire : API JSON + interface React embarquée. Écoute sur 127.0.0.1 uniquement.
+//! Un binaire : API JSON + interface React embarquée. Écoute sur 0.0.0.0 par défaut (variable OPENOPS_HOST).
 
 /// Erreur montrée telle quelle à l'utilisateur (HTTP 400).
 macro_rules! need {
@@ -17,6 +17,7 @@ macro_rules! re {
     };
 }
 
+mod auth;
 mod db;
 mod hosts;
 mod runs;
@@ -147,11 +148,15 @@ pub fn run(mut c: Command, secs: u64, timeout_msg: &str) -> R<Output> {
 #[allow_missing = true]
 struct Web;
 
-// shortcut: écoute sur 127.0.0.1 sans authentification, ajouter un login avant toute exposition réseau
-const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+// shortcut: seuls localhost et les adresses IP passent le contrôle Host, pas un nom DNS (serveur.lan) : ajouter une liste si besoin
+fn host_allowed(hostname: &str) -> bool {
+    // une IP littérale ne peut pas servir au DNS rebinding, qui passe par un nom de domaine
+    hostname == "localhost" || hostname.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>().is_ok()
+}
 type Reply = (u16, Vec<u8>, &'static str);
+const JSON: &str = "application/json; charset=utf-8";
 
-fn api(method: &str, path: &str, query: &str, b: &Value) -> Option<R> {
+fn api(method: &str, path: &str, query: &str, b: &Value, user: &str) -> Option<R> {
     let seg: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let n = |s: &str| s.parse::<i64>().ok();
     let qint = |k: &str| -> R<i64> {
@@ -159,7 +164,10 @@ fn api(method: &str, path: &str, query: &str, b: &Value) -> Option<R> {
         v.parse().map_err(|_| Bad("Offset invalide".into()))
     };
     Some(match (method, seg.as_slice()) {
-        ("GET", ["api", "state"]) => runs::state(),
+        ("GET", ["api", "state"]) => runs::state().map(|mut s| {
+            s["user"] = user.into();
+            s
+        }),
         ("GET", ["api", "activity"]) => runs::activity(),
         ("GET", ["api", "projects", p]) => sources::project_detail(n(p)?),
         ("POST", ["api", "projects", p, "vars"]) => sources::save_vars(n(p)?, b),
@@ -203,33 +211,46 @@ fn static_file(path: &str) -> Reply {
     (200, f.data.into_owned(), ctype)
 }
 
-/// Toute la logique HTTP, sans socket : testable directement.
-pub fn respond(method: &str, url: &str, host: &str, ctype: &str, body: &[u8]) -> Reply {
-    let err = |code, msg: &str| (code, json!({ "error": msg }).to_string().into_bytes(), "application/json; charset=utf-8");
+/// Toute la logique HTTP, sans socket : testable directement. Le dernier champ est l'en-tête Set-Cookie éventuel.
+pub fn respond(method: &str, url: &str, host: &str, cookie: &str, ctype: &str, body: &[u8]) -> (u16, Vec<u8>, &'static str, Option<String>) {
+    let err = |code, msg: &str| (code, json!({ "error": msg }).to_string().into_bytes(), JSON, None);
     // Host vérifié contre le DNS rebinding ; écritures en JSON seulement contre les POST cross-site.
     let hostname = host.rsplit_once(':').map_or(host, |h| h.0);
-    if !ALLOWED_HOSTS.contains(&hostname) {
+    if !host_allowed(hostname) {
         return err(403, "Hôte non autorisé");
     }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     if method == "GET" && !path.starts_with("/api/") {
-        return static_file(path);
+        let (code, data, ctype) = static_file(path); // l'interface se charge sans session : elle affiche la connexion
+        return (code, data, ctype, None);
     }
     if method != "GET" && !ctype.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
         return err(415, "JSON attendu");
     }
     let b = if method == "GET" || body.is_empty() { Ok(json!({})) } else { serde_json::from_slice::<Value>(body) };
-    let result = match b {
-        Ok(b) if b.is_object() => match api(method, path, query, &b) {
-            Some(r) => r,
-            None => return err(404, "Introuvable"),
-        },
-        Ok(_) => Err(Bad("Objet JSON attendu".into())),
-        Err(e) => Err(e.into()),
+    let b = match b {
+        Ok(b) if b.is_object() => b,
+        Ok(_) => return err(400, "Objet JSON attendu"),
+        Err(e) => return err(400, &Bad::from(e).0),
     };
-    match result {
-        Ok(v) => (200, v.to_string().into_bytes(), "application/json; charset=utf-8"),
-        Err(Bad(msg)) => {
+    match (method, path) {
+        ("POST", "/api/login") => {
+            return match auth::login(&b) {
+                Ok((v, token)) => (200, v.to_string().into_bytes(), JSON, Some(auth::set_cookie(&token))),
+                Err(Bad(msg)) => err(400, &msg),
+            };
+        }
+        ("POST", "/api/logout") => {
+            auth::logout(cookie);
+            return (200, b"{}".to_vec(), JSON, Some(format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0", auth::COOKIE)));
+        }
+        _ => {}
+    }
+    let Some(user) = auth::user(cookie) else { return err(401, "Connexion requise") };
+    match api(method, path, query, &b, &user) {
+        None => err(404, "Introuvable"),
+        Some(Ok(v)) => (200, v.to_string().into_bytes(), JSON, None),
+        Some(Err(Bad(msg))) => {
             log("warn", format!("{method} {path} : {msg}"));
             err(400, &msg)
         }
@@ -238,17 +259,20 @@ pub fn respond(method: &str, url: &str, host: &str, ctype: &str, body: &[u8]) ->
 
 fn handle(mut req: tiny_http::Request) {
     let header = |name: &'static str| req.headers().iter().find(|h| h.field.equiv(name)).map_or(String::new(), |h| h.value.to_string());
-    let (host, ctype) = (header("Host"), header("Content-Type"));
+    let (host, cookie, ctype) = (header("Host"), header("Cookie"), header("Content-Type"));
     let mut body = Vec::new();
     let _ = req.as_reader().take(10 << 20).read_to_end(&mut body);
-    let (code, data, ctype) = respond(req.method().as_str(), req.url(), &host, &ctype, &body);
+    let (code, data, ctype, set_cookie) = respond(req.method().as_str(), req.url(), &host, &cookie, &ctype, &body);
     // Fichiers de Vite nommés par leur empreinte : cache permanent ; le reste jamais.
     let cache = if req.url().starts_with("/assets/") { "public, max-age=31536000, immutable" } else { "no-store" };
     let h = |k: &str, v: &str| tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap();
-    let resp = tiny_http::Response::from_data(data)
+    let mut resp = tiny_http::Response::from_data(data)
         .with_status_code(code)
         .with_header(h("Content-Type", ctype))
         .with_header(h("Cache-Control", cache));
+    if let Some(c) = set_cookie {
+        resp.add_header(h("Set-Cookie", &c));
+    }
     let _ = req.respond(resp);
 }
 
@@ -280,15 +304,16 @@ fn main() {
         std::process::exit(1);
     }
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8077);
-    let server = match tiny_http::Server::http(("127.0.0.1", port)) {
+    let bind = std::env::var("OPENOPS_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let server = match tiny_http::Server::http((bind.as_str(), port)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("OpenOps : port {port} indisponible : {e}");
+            eprintln!("OpenOps : écoute impossible sur {bind}:{port} : {e}");
             std::process::exit(1);
         }
     };
     let data_dir = fs::canonicalize(data()).unwrap_or_else(|_| data());
-    log("info", format!("OpenOps {} démarré → http://127.0.0.1:{port} (données : {})", env!("CARGO_PKG_VERSION"), data_dir.display()));
+    log("info", format!("OpenOps {} démarré → http://{bind}:{port} (données : {})", env!("CARGO_PKG_VERSION"), data_dir.display()));
     match hosts::ansible_version() {
         Some(v) => log("info", format!("Ansible détecté : {v}")),
         None => log("error", "ansible-playbook introuvable dans le PATH : installe ansible-core"),

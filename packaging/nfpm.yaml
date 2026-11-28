@@ -9,7 +9,7 @@ priority: optional
 maintainer: OpenOps <openops@localhost>
 description: |
   Déploie des playbooks Ansible (dossier local, GitHub, Forgejo) et suit chaque hôte.
-  Interface web sur http://127.0.0.1:8077, service systemd « openops ».
+  Interface web sur le port 8077 (ouvert dans firewalld/ufw), connexion avec un compte Linux, service systemd « openops ».
 homepage: https://github.com/midnights-ra1n/OpenOps
 license: MIT
 
@@ -19,6 +19,13 @@ contents:
     file_info: { mode: 0755 }
   - src: packaging/openops.service
     dst: /usr/lib/systemd/system/openops.service
+  - src: packaging/openops-auth.socket
+    dst: /usr/lib/systemd/system/openops-auth.socket
+  - src: packaging/openops-auth@.service
+    dst: /usr/lib/systemd/system/openops-auth@.service
+  - src: server/src/openops_pam.py
+    dst: /usr/lib/openops/openops_pam.py
+    file_info: { mode: 0644 }
   - src: packaging/openops.env
     dst: /etc/openops/openops.env
     type: config|noreplace

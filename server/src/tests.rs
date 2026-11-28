@@ -156,21 +156,33 @@ fn delete_local_source_keeps_folder() {
 #[test]
 fn http_guards() {
     let _e = setup();
+    let cookie = format!("theme=x; {}={}", auth::COOKIE, auth::new_session("test"));
     let call = |method, url, host, ctype, body: &str| {
-        let (code, data, _) = respond(method, url, host, ctype, body.as_bytes());
+        let (code, data, _, _) = respond(method, url, host, &cookie, ctype, body.as_bytes());
         (code, serde_json::from_slice::<Value>(&data).unwrap_or(Value::Null))
     };
     assert_eq!(call("POST", "/api/hosts", "evil.example", "application/json", "{}").0, 403);
+    assert_eq!(call("POST", "/api/hosts", "192.168.1.10:8077", "application/json", "{}").0, 400);
+    assert_eq!(call("POST", "/api/hosts", "[::1]:8077", "application/json", "{}").0, 400);
     assert_eq!(call("POST", "/api/hosts", "localhost:8077", "text/plain", "{}").0, 415);
     assert_eq!(call("POST", "/api/hosts", "127.0.0.1:8077", "application/json; charset=utf-8", "{}").0, 400);
     assert_eq!(call("POST", "/api/hosts", "localhost", "application/json", "[]").0, 400);
     assert_eq!(call("GET", "/api/nope", "localhost", "", "").0, 404);
     assert_eq!(call("GET", "/api/runs/abc", "localhost", "", "").0, 404);
+    // sans session : interface servie, API refusée ; identifiant invalide refusé avant PAM
+    assert_eq!(respond("GET", "/api/state", "localhost", "", "", b"").0, 401);
+    assert_eq!(respond("GET", "/api/state", "localhost", "openops_session=faux", "", b"").0, 401);
+    assert_eq!(respond("GET", "/", "localhost", "", "", b"").0, 200);
+    assert_eq!(respond("POST", "/api/login", "localhost", "", "application/json", br#"{"user":"a;rm","password":"x"}"#).0, 400);
     hosts::save_env(&json!({"name": "SECRET_X", "value": "ne-doit-pas-sortir"})).unwrap();
     let (code, body) = call("GET", "/api/state", "localhost", "", "");
     assert_eq!(code, 200);
     assert!(!body.to_string().contains("ne-doit-pas-sortir"));
     assert_eq!(body["env"], json!(["SECRET_X"]));
+    assert_eq!(body["user"], "test");
+    let (code, _, _, set) = respond("POST", "/api/logout", "localhost", &cookie, "application/json", b"{}");
+    assert!(code == 200 && set.unwrap().contains("Max-Age=0"));
+    assert_eq!(call("GET", "/api/state", "localhost", "", "").0, 401);
 }
 
 #[test]

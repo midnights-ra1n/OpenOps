@@ -1,0 +1,14 @@
+[Unit]
+Description=OpenOps : vérification des mots de passe Linux
+Documentation=https://github.com/midnights-ra1n/OpenOps
+
+[Socket]
+# Seul le groupe openops (le serveur) peut demander une vérification
+ListenStream=/run/openops-auth.sock
+SocketUser=root
+SocketGroup=openops
+SocketMode=0660
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

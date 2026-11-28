@@ -18,7 +18,9 @@ sudo dnf install ./openops-*.rpm        # RHEL, AlmaLinux, Rocky 8, 9 et 10
 
 Le paquet installe `ansible-core`, `git` et le client SSH, crée l'utilisateur système `openops` (données dans `/var/lib/openops`), lui génère une clé SSH et démarre le service `openops`. Journal : `journalctl -u openops`, ou la page **Activité**.
 
-OpenOps écoute sur `127.0.0.1:8077` uniquement. Depuis ton poste : `ssh -L 8077:127.0.0.1:8077 serveur`, puis <http://localhost:8077>. Le port se règle dans `/etc/openops/openops.env`.
+OpenOps écoute sur `0.0.0.0:8077` : <http://IP-du-serveur:8077>. Le paquet ouvre le port dans firewalld ou ufw s'ils sont actifs, et le referme à la désinstallation. Port et adresse d'écoute se règlent dans `/etc/openops/openops.env` (`OPENOPS_HOST=127.0.0.1` pour revenir à un accès par tunnel SSH : `ssh -L 8077:127.0.0.1:8077 serveur`). L'interface s'ouvre par adresse IP ou `localhost`, pas par nom DNS.
+
+Connexion avec un compte Linux du serveur (identifiant et mot de passe, vérifiés par PAM) : `root` ou membre de `sudo`, `wheel` ou `admin`. La vérification passe par `openops-auth.socket`, un petit service root qui ne fait que ça (le serveur, lui, tourne sous `openops`). Pile PAM : `/etc/pam.d/openops`. Les sessions durent 7 jours et sont perdues au redémarrage du service.
 
 Pour qu'Ansible entre sur tes hôtes, autorise la clé affichée dans **Environnement** (`~/.ssh/authorized_keys` de l'utilisateur de déploiement), ou fais un premier déploiement avec le mot de passe SSH (étape Options). Une source « dossier local » doit être lisible par l'utilisateur `openops`.
 
@@ -32,7 +34,7 @@ cargo test --manifest-path server/Cargo.toml        # tests (les lancements rée
 cd web && npm test                                  # logique des étapes
 ```
 
-Variables : `OPENOPS_DATA` (dossier des données, `data` par défaut), `PORT` (8077). La base SQLite de la première version Python est reprise telle quelle.
+Variables : `OPENOPS_DATA` (dossier des données, `data` par défaut), `OPENOPS_HOST` (adresse d'écoute, `0.0.0.0`), `PORT` (8077). La base SQLite de la première version Python est reprise telle quelle.
 
 Release : chaque push sur la branche `stable` (`git push origin dev:stable`) compile, installe et teste chaque paquet sur Debian 12/13, Ubuntu 22.04/24.04, AlmaLinux 8/9/10 et Rocky 9, puis publie la release `vMAJEUR.MINEUR.N` : `MAJEUR.MINEUR` vient de `server/Cargo.toml`, `N` suit la dernière release (v0.1.0, v0.1.1…). Pour passer à v0.2.0, change la version dans `Cargo.toml`. Les autres branches produisent des paquets de test (`0.1.0~dev.N`, artefact « paquets » du run) ; le lancement manuel du workflow ajoute les tests d'installation.
 
@@ -55,4 +57,4 @@ Le formulaire avance en 5 étapes : **Playbook → Hôtes → Variables → Opti
 
 ## Sécurité
 
-Écoute uniquement sur `127.0.0.1`, sans authentification ; requêtes d'autres sites refusées (contrôle de l'en-tête Host, écritures en JSON seulement). Jetons, secrets et variables sont stockés en clair dans le dossier de données (droits 700). Ne l'expose pas sur le réseau sans y ajouter une authentification.
+Écoute sur toutes les interfaces, connexion par compte Linux admin (cookie `HttpOnly`, `SameSite=Strict`, une tentative à la fois). Le trafic est en HTTP clair : mot de passe et cookie passent sans chiffrement sur le réseau ; requêtes d'autres sites refusées (contrôle de l'en-tête Host, écritures en JSON seulement). Jetons, secrets et variables sont stockés en clair dans le dossier de données (droits 700). Garde-le sur un réseau de confiance, derrière un proxy HTTPS, ou repasse à `OPENOPS_HOST=127.0.0.1`.

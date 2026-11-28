@@ -22,7 +22,7 @@ export interface Run {
 }
 export interface State {
   sources: Source[]; projects: Project[]; hosts: Host[]; runs: Run[]; run_count: number;
-  env: string[]; shell_env: string[]; ansible: string | null; ssh_key: string; version: string;
+  env: string[]; shell_env: string[]; ansible: string | null; ssh_key: string; version: string; user: string;
 }
 export interface InvHost { name: string; address: string; port: number }
 export interface ProjectDetail {
@@ -45,6 +45,7 @@ export interface Live { status: RunStatus; text: string; offset: number; events:
 export async function api<T>(url: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   const res = await fetch(url, method === 'GET' ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) dispatchEvent(new Event('openops:login')); // session absente ou expirée : écran de connexion
   if (!res.ok) throw new Error(data.error || `Erreur ${res.status}`);
   return data as T;
 }
