@@ -247,7 +247,7 @@ fn host_test_reads_system() {
     }
     let _e = setup();
     let hid = hosts::save_host(&json!({"name": "local", "address": "127.0.0.1", "vars": "ansible_connection: local\n"})).unwrap()["id"].as_i64().unwrap();
-    let r = hosts::test_host(hid).unwrap();
+    let r = hosts::test_host(hid, &json!({})).unwrap();
     assert_eq!(r["status"], "ok", "{r}");
     assert!(!r["os"].as_str().unwrap().is_empty());
     assert!(!data().join("checks").join(hid.to_string()).exists());

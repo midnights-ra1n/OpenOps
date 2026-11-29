@@ -176,7 +176,7 @@ fn api(method: &str, path: &str, query: &str, b: &Value, user: &str) -> Option<R
         ("POST", ["api", "sources", s, "sync"]) => sources::sync_source(n(s)?),
         ("DELETE", ["api", "sources", s]) => sources::delete_source(n(s)?),
         ("POST", ["api", "hosts"]) => hosts::save_host(b),
-        ("POST", ["api", "hosts", h, "test"]) => hosts::test_host(n(h)?),
+        ("POST", ["api", "hosts", h, "test"]) => hosts::test_host(n(h)?, b),
         ("DELETE", ["api", "hosts", h]) => hosts::delete_host(n(h)?),
         ("POST", ["api", "env"]) => hosts::save_env(b),
         ("DELETE", ["api", "env", name]) if hosts::ENV_NAME.is_match(name) => hosts::delete_env(name),

@@ -37,8 +37,8 @@ scripts:
 # Ansible installé d'office avec le paquet, par le gestionnaire de la distribution.
 overrides:
   deb:
-    depends: ["ansible-core (>= 2.12) | ansible (>= 4)", git, openssh-client, passwd, util-linux]
-    recommends: [sshpass]
+    depends: ["ansible-core (>= 2.12) | ansible (>= 4)", git, openssh-client, passwd, util-linux, sshpass]
   rpm:
+    # sshpass vient d'EPEL sur RHEL : simple recommandation pour ne pas bloquer l'installation
     depends: [ansible-core, git-core, openssh-clients, shadow-utils, util-linux]
     recommends: [sshpass]

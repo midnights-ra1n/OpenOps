@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { api, fmt, plural, shortName } from '../api.ts';
 import { Act, CONN_ST, CardHead, Empty, Field, Form, Header, NotFound, Pad, Status, hostRuns, runTags, useApp } from '../ui.tsx';
 
@@ -31,6 +32,7 @@ export function HostsView() {
 
 export function HostView({ id }: { id: number }) {
   const { S, reload, toast } = useApp();
+  const [pw, setPw] = useState('');
   const h = S.hosts.find(x => x.id === id);
   if (!h) return <NotFound />;
   const hist = hostRuns(S, h.id), seen = new Set<string>();
@@ -40,8 +42,9 @@ export function HostView({ id }: { id: number }) {
     <>
       <Header eyebrow={<a href="#/hotes">Hôtes</a>} title={h.name} sub={<span className="mono-s">{h.address}:{h.port}</span>}>
         <Act className="btn ghost" busyLabel="Test en cours…" onClick={async () => {
-          const r = await api<{ status: string; os?: string; msg?: string }>(`/api/hosts/${h.id}/test`, {});
-          toast(r.status === 'ok' ? `Joignable · ${r.os}` : `${CONN_ST[r.status][0]} : ${r.msg}`, r.status !== 'ok');
+          const r = await api<{ status: string; os?: string; msg?: string }>(`/api/hosts/${h.id}/test`, { password: pw });
+          toast(r.status === 'ok' ? `Joignable · ${r.os}${pw ? ' · clé d’OpenOps autorisée' : ''}` : `${CONN_ST[r.status][0]} : ${r.msg}`, r.status !== 'ok');
+          if (r.status === 'ok') setPw('');
           await reload();
         }}>Tester la connexion</Act>
         <a className="btn ghost" href={`#/hotes/${h.id}/modifier`}>Modifier</a>
@@ -67,7 +70,10 @@ export function HostView({ id }: { id: number }) {
                 {ci.msg && <><dt>Erreur</dt><dd className="mono-s">{ci.msg}</dd></>}
                 <dt>Testé le</dt><dd>{fmt(h.checked_at)}</dd>
               </dl>
-            ) : <p className="muted" style={{ margin: 0 }}>Pas encore testé. Le test se connecte en SSH et lit le système de la machine. Pense à autoriser la <a href="#/environnement">clé SSH d’OpenOps</a> sur l’hôte.</p>}
+            ) : <p className="muted" style={{ margin: 0 }}>Pas encore testé. Le test se connecte en SSH et lit le système de la machine.</p>}
+            {h.check_status !== 'ok' && <div style={{ marginTop: 16 }}>
+              <Field id="h-pw" label={`Mot de passe SSH de ${h.user || 'l’utilisateur'}`} hint="Premier test : OpenOps se connecte avec ce mot de passe et autorise sa clé SSH sur l’hôte. Jamais enregistré."><input id="h-pw" type="password" value={pw} onChange={e => setPw(e.target.value)} autoComplete="off" aria-describedby="h-pw-hint" /></Field>
+            </div>}
           </section>
           <section className="card"><CardHead title="Configuration" />
             <dl className="kv"><dt>Adresse</dt><dd className="mono-s">{h.address}:{h.port}</dd>

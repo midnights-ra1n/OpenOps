@@ -1,5 +1,7 @@
 //! Hôtes, inventaire généré, test de connexion, variables d'environnement.
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -120,41 +122,71 @@ pub fn host_event(events: &str, name: &str) -> Option<Value> {
     events.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|e| e["e"] == "host" && e["host"] == name)
 }
 
-pub fn test_host(hid: i64) -> R {
+/// Test de connexion. Avec `password` : dépose d'abord la clé d'OpenOps dans authorized_keys, puis teste par clé.
+pub fn test_host(hid: i64, b: &Value) -> R {
     let h = one("select * from hosts where id = ?", params![hid])?.ok_or_else(|| Bad("Hôte introuvable".into()))?;
     let d = data().join("checks").join(hid.to_string());
     let _ = fs::remove_dir_all(&d);
     let inv = write_inventory(&d, std::slice::from_ref(&h))?;
     fs::create_dir_all(d.join("callback_plugins"))?;
     fs::write(d.join("callback_plugins/openops_events.py"), PLUGIN)?;
-    let mut c = Command::new("ansible");
-    c.current_dir(&d)
-        .args(["all", "-i"])
-        .arg(&inv)
-        .args(["-m", "ansible.builtin.setup", "-a", "gather_subset=!all"])
-        // forme « --opt=valeur » : une valeur qui commence par « -o » serait lue comme une option
-        .arg("--ssh-common-args=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10")
-        .envs(run_env()?)
-        .env("ANSIBLE_LOAD_CALLBACK_PLUGINS", "1")
-        .env("ANSIBLE_CALLBACK_PLUGINS", d.join("callback_plugins"))
-        .env("OPENOPS_EVENTS", d.join("events.jsonl"));
-    if !h.s("user").is_empty() {
-        c.args(["-u", h.s("user")]);
-    }
-    let out = crate::run(c, 120, "Délai de 2 minutes dépassé");
-    let ev = host_event(&fs::read_to_string(d.join("events.jsonl")).unwrap_or_default(), h.s("name"));
-    let _ = fs::remove_dir_all(&d);
-    let msg = |e: &Value| json!({"msg": e["msg"].as_str().unwrap_or_default()});
-    let (status, info) = match (out, ev) {
-        (Err(e), _) => ("failed", json!({"msg": e.0})),
-        (_, Some(e)) if e["status"] == "ok" || e["status"] == "changed" => ("ok", e["facts"].clone()),
-        (_, Some(e)) if e["status"] == "unreachable" => ("unreachable", msg(&e)),
-        (_, Some(e)) => ("failed", msg(&e)),
-        (Ok(o), None) => {
-            let err = lossy(&o.stderr);
-            ("failed", json!({"msg": err.trim().lines().last().unwrap_or("Réponse illisible d’ansible")}))
+    // Une commande `ansible` ad hoc sur l'hôte ; son résultat va dans <step>.jsonl.
+    let ansible = |step: &str, module: &str, args: &str| -> R<(Command, PathBuf)> {
+        let events = d.join(format!("{step}.jsonl"));
+        let mut c = Command::new("ansible");
+        c.current_dir(&d)
+            .args(["all", "-i"])
+            .arg(&inv)
+            .args(["-m", module, "-a", args])
+            // forme « --opt=valeur » : une valeur qui commence par « -o » serait lue comme une option
+            .arg("--ssh-common-args=-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10")
+            .envs(run_env()?)
+            .env("ANSIBLE_LOAD_CALLBACK_PLUGINS", "1")
+            .env("ANSIBLE_CALLBACK_PLUGINS", d.join("callback_plugins"))
+            .env("OPENOPS_EVENTS", &events);
+        if !h.s("user").is_empty() {
+            c.args(["-u", h.s("user")]);
+        }
+        Ok((c, events))
+    };
+    let outcome = |(c, events): (Command, PathBuf)| {
+        let out = crate::run(c, 120, "Délai de 2 minutes dépassé");
+        let ev = host_event(&fs::read_to_string(events).unwrap_or_default(), h.s("name"));
+        let msg = |e: &Value| json!({"msg": e["msg"].as_str().unwrap_or_default()});
+        match (out, ev) {
+            (Err(e), _) => ("failed", json!({"msg": e.0})),
+            (_, Some(e)) if e["status"] == "ok" || e["status"] == "changed" => ("ok", e["facts"].clone()),
+            (_, Some(e)) if e["status"] == "unreachable" => ("unreachable", msg(&e)),
+            (_, Some(e)) => ("failed", msg(&e)),
+            (Ok(o), None) => {
+                let err = lossy(&o.stderr);
+                ("failed", json!({"msg": err.trim().lines().last().unwrap_or("Réponse illisible d’ansible")}))
+            }
         }
     };
+    let password = st(b.get("password"));
+    let (status, info) = 'test: {
+        if !password.is_empty() {
+            re!(PUBKEY, r"^[A-Za-z0-9+/=@._: -]+$"); // aucun guillemet : la clé est insérée telle quelle dans le script
+            let key = ssh_key();
+            need!(!key.is_empty() && PUBKEY.is_match(&key), "OpenOps n’a pas de clé SSH (~/.ssh/id_ed25519.pub) à déposer sur l’hôte");
+            let script = format!(
+                "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF '{key}' ~/.ssh/authorized_keys || echo '{key}' >> ~/.ssh/authorized_keys)"
+            );
+            let secrets = d.join("secrets.json");
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&secrets)?.write_all(json!({"ansible_password": password}).to_string().as_bytes())?;
+            let (mut c, events) = ansible("key", "ansible.builtin.shell", &script)?;
+            c.arg("-e").arg(format!("@{}", secrets.display()));
+            let (s, i) = outcome((c, events));
+            let _ = fs::remove_file(&secrets);
+            if s != "ok" {
+                break 'test (s, json!({"msg": format!("Dépôt de la clé d’OpenOps : {}", i["msg"].as_str().unwrap_or_default())}));
+            }
+            log("info", format!("Clé d’OpenOps autorisée sur {}", h.s("name")));
+        }
+        outcome(ansible("check", "ansible.builtin.setup", "gather_subset=!all")?)
+    };
+    let _ = fs::remove_dir_all(&d);
     let info = if info.is_object() { info } else { json!({}) };
     x("update hosts set check_status = ?, check_info = ?, checked_at = ? where id = ?", params![status, info.to_string(), now(), hid])?;
     let detail = info["os"].as_str().or(info["msg"].as_str()).unwrap_or_default();
