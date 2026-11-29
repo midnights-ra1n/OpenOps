@@ -306,6 +306,9 @@ pub fn state() -> R {
     for h in &mut hosts {
         let v = parsed(h.s("check_info"), "{}")?;
         h.insert("check_info".into(), v);
+        // Clé publique de la clé propre à l'hôte : à retrouver dans authorized_keys côté hôte.
+        let pubkey = if h.s("key_file").is_empty() { String::new() } else { hosts::public_key(&crate::sources::expand(h.s("key_file"))) };
+        h.insert("key_pub".into(), json!(pubkey));
     }
     let used: BTreeSet<&str> = projects.iter().flat_map(|p| p["env"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
     let shell_env: Vec<&str> = used.into_iter().filter(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty())).collect();

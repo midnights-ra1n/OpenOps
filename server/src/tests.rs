@@ -252,3 +252,32 @@ fn host_test_reads_system() {
     assert!(!r["os"].as_str().unwrap().is_empty());
     assert!(!data().join("checks").join(hid.to_string()).exists());
 }
+
+#[test]
+fn pasted_key_is_stored_checked_and_removed() {
+    let e = setup();
+    let keygen = |name: &str, pass: &str| {
+        let k = e.tmp.join(name);
+        assert!(std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", pass, "-f"]).arg(&k).status().unwrap().success());
+        fs::read_to_string(k).unwrap()
+    };
+    let host = |key: &str| hosts::save_host(&json!({"name": "vps", "address": "10.0.0.9", "key_text": key.replace('\n', "\r\n")}));
+    assert!(host("pas une clé").is_err());
+    assert!(host(&keygen("protegee", "secret")).is_err(), "phrase de passe refusée");
+    assert!(one("select id from hosts", params![]).unwrap().is_none(), "rien en base après un refus");
+
+    let hid = host(&keygen("ok", "")).unwrap()["id"].as_i64().unwrap();
+    let kf = one("select key_file from hosts where id = ?", params![hid]).unwrap().unwrap().s("key_file").to_string();
+    assert_eq!(PathBuf::from(&kf), data().join("keys").join(format!("host-{hid}")));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(&kf).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_dir(data().join("keys")).unwrap().count(), 1, "pas de fichier temporaire oublié");
+    let key_pub = runs::state().unwrap()["hosts"][0]["key_pub"].as_str().unwrap().to_string();
+    assert_eq!(key_pub, fs::read_to_string(e.tmp.join("ok.pub")).unwrap().trim(), "clé publique affichée = celle de la clé collée");
+
+    // Modifier sans recoller garde la clé ; supprimer l'hôte supprime la clé.
+    hosts::save_host(&json!({"id": hid, "name": "vps", "address": "10.0.0.9", "key_file": kf})).unwrap();
+    assert!(Path::new(&kf).exists());
+    hosts::delete_host(hid).unwrap();
+    assert!(!Path::new(&kf).exists());
+}

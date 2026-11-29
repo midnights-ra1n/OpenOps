@@ -267,7 +267,7 @@ pub fn sync_source(sid: i64) -> R {
     Ok(json!({"ok": true}))
 }
 
-fn expand(p: &str) -> PathBuf {
+pub fn expand(p: &str) -> PathBuf {
     match (p.strip_prefix('~'), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(home).join(rest.trim_start_matches('/')),
         _ => PathBuf::from(p),

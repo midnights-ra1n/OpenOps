@@ -11,7 +11,7 @@ export interface Playbook { file: string; title: string }
 export interface Project { id: number; source_id: number; path: string; playbooks: Playbook[]; tags: string[]; env: string[]; vars: string }
 export interface HostInfo { os?: string; hostname?: string; kernel?: string; arch?: string; msg?: string }
 export interface Host {
-  id: number; name: string; address: string; port: number; user: string; key_file: string; groups: string; vars: string; notes: string;
+  id: number; name: string; address: string; port: number; user: string; key_file: string; key_pub: string; groups: string; vars: string; notes: string;
   check_status: 'ok' | 'unreachable' | 'failed' | null; check_info: HostInfo; checked_at: string | null;
 }
 export interface Target { run_id: number; host_id: number; name: string; status: RunStatus }

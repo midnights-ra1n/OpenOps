@@ -66,20 +66,59 @@ pub fn save_host(b: &Value) -> R {
     );
     let (vars, notes, groups) = (st(b.get("vars")), st(b.get("notes")), groups.join(","));
     let id = int_field(b, "id", 0)?;
+    // Clé collée dans l'interface : vérifiée avant toute écriture en base, rangée sous data/keys/host-<id>.
+    let pasted = st(b.get("key_text")).replace("\r\n", "\n").trim().to_string();
+    let pending = if pasted.is_empty() { None } else { Some(store_key(&pasted)?) };
+    let id = save_host_row(id, [&name, &address, &user, &key_file, &groups, &vars, &notes], port)?;
+    let managed = data().join("keys").join(format!("host-{id}"));
+    if let Some(tmp) = pending {
+        fs::rename(tmp, &managed)?;
+        x("update hosts set key_file = ? where id = ?", params![managed.to_string_lossy(), id])?;
+    } else if key_file != managed.to_string_lossy() {
+        let _ = fs::remove_file(&managed); // clé personnalisée retirée ou remplacée par un chemin
+    }
+    Ok(json!({"id": id}))
+}
+
+/// Écrit la clé privée (0600) dans data/keys et vérifie qu'ssh peut la lire sans phrase de passe.
+fn store_key(text: &str) -> R<PathBuf> {
+    need!(text.starts_with("-----BEGIN ") && text.contains("PRIVATE KEY-----"), "Clé privée invalide : colle tout le bloc « -----BEGIN … PRIVATE KEY----- »");
+    let dir = data().join("keys");
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = dir.join(format!("tmp-{}-{nanos}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(format!("{text}\n").as_bytes())?;
+    if public_key(&tmp).is_empty() {
+        let _ = fs::remove_file(&tmp);
+        need!(false, "Clé illisible par ssh, ou protégée par une phrase de passe (non prise en charge)");
+    }
+    Ok(tmp)
+}
+
+/// Clé publique d'une clé privée ; vide si ssh-keygen ne peut pas la lire.
+pub fn public_key(private: &Path) -> String {
+    let mut c = Command::new("ssh-keygen");
+    c.arg("-y").arg("-f").arg(private);
+    crate::run(c, 10, "").ok().filter(|o| o.status.success()).map(|o| lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+fn save_host_row(id: i64, [name, address, user, key_file, groups, vars, notes]: [&str; 7], port: i64) -> R<i64> {
     if id != 0 {
         x(
             "update hosts set name = ?, address = ?, port = ?, user = ?, key_file = ?, groups = ?, vars = ?, notes = ? where id = ?",
             params![name, address, port, user, key_file, groups, vars, notes, id],
         )?;
         log("info", format!("Hôte modifié : {name} ({address}:{port})"));
-        return Ok(json!({"id": id}));
+        return Ok(id);
     }
     let id = x(
         "insert into hosts (name, address, port, user, key_file, groups, vars, notes) values (?, ?, ?, ?, ?, ?, ?, ?)",
         params![name, address, port, user, key_file, groups, vars, notes],
     )?;
     log("info", format!("Hôte ajouté : {name} ({address}:{port})"));
-    Ok(json!({"id": id}))
+    Ok(id)
 }
 
 fn int_field(b: &Value, k: &str, default: i64) -> R<i64> {
@@ -89,6 +128,7 @@ fn int_field(b: &Value, k: &str, default: i64) -> R<i64> {
 pub fn delete_host(hid: i64) -> R {
     if let Some(h) = one("select name from hosts where id = ?", params![hid])? {
         x("delete from hosts where id = ?", params![hid])?;
+        let _ = fs::remove_file(data().join("keys").join(format!("host-{hid}")));
         log("info", format!("Hôte supprimé : {}", h.s("name")));
     }
     Ok(json!({"ok": true}))
@@ -168,8 +208,9 @@ pub fn test_host(hid: i64, b: &Value) -> R {
     let (status, info) = 'test: {
         if !password.is_empty() {
             re!(PUBKEY, r"^[A-Za-z0-9+/=@._: -]+$"); // aucun guillemet : la clé est insérée telle quelle dans le script
-            let key = ssh_key();
-            need!(!key.is_empty() && PUBKEY.is_match(&key), "OpenOps n’a pas de clé SSH (~/.ssh/id_ed25519.pub) à déposer sur l’hôte");
+            // La clé que l'hôte utilisera ensuite : la sienne si elle est définie, sinon celle d'OpenOps.
+            let key = if h.s("key_file").is_empty() { ssh_key() } else { public_key(&crate::sources::expand(h.s("key_file"))) };
+            need!(!key.is_empty() && PUBKEY.is_match(&key), "Pas de clé SSH lisible à déposer sur l’hôte (clé de l’hôte, ou ~/.ssh/id_ed25519.pub d’OpenOps)");
             let script = format!(
                 "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && (grep -qxF '{key}' ~/.ssh/authorized_keys || echo '{key}' >> ~/.ssh/authorized_keys)"
             );

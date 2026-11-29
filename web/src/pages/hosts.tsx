@@ -1,6 +1,9 @@
 import { useState } from 'react';
-import { api, fmt, plural, shortName } from '../api.ts';
+import { api, type Host, fmt, plural, shortName } from '../api.ts';
 import { Act, CONN_ST, CardHead, Empty, Field, Form, Header, NotFound, Pad, Status, hostRuns, runTags, useApp } from '../ui.tsx';
+
+/** Clé collée dans l'interface, rangée par le serveur sous data/keys/host-<id>. */
+const pastedKey = (h?: Host) => !!h && h.key_file.endsWith(`/keys/host-${h.id}`);
 
 export function HostsView() {
   const { S } = useApp();
@@ -77,9 +80,11 @@ export function HostView({ id }: { id: number }) {
           </section>
           <section className="card"><CardHead title="Configuration" />
             <dl className="kv"><dt>Adresse</dt><dd className="mono-s">{h.address}:{h.port}</dd>
-              <dt>Clé SSH</dt><dd className="mono-s">{h.key_file || <span className="faint">clé par défaut d’OpenOps</span>}</dd>
+              <dt>Clé SSH</dt><dd className="mono-s">{pastedKey(h) ? <span className="faint">clé personnalisée</span> : h.key_file || <span className="faint">clé par défaut d’OpenOps</span>}</dd>
               <dt>Test</dt><dd>{h.user || <span className="faint">utilisateur courant</span>}</dd>
               <dt>Groupes</dt><dd>{h.groups.replaceAll(',', ', ') || '—'}</dd></dl>
+            {h.key_pub && <><p className="label" style={{ margin: '20px 0 8px' }}>Clé publique (à avoir dans authorized_keys)</p><pre className="code key">{h.key_pub}</pre></>}
+            {h.key_file && !h.key_pub && <p className="hint">Clé introuvable ou illisible par ssh sur le serveur : {h.key_file}</p>}
             {h.vars.trim() && <><p className="label" style={{ margin: '20px 0 8px' }}>Variables d’hôte</p><pre className="code">{h.vars}</pre></>}
             {h.notes.trim() && <><p className="label" style={{ margin: '20px 0 8px' }}>Notes</p><p className="muted" style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{h.notes}</p></>}
           </section>
@@ -91,6 +96,7 @@ export function HostView({ id }: { id: number }) {
 
 export function HostForm({ id }: { id?: number }) {
   const { S, reload, toast } = useApp();
+  const [dropKey, setDropKey] = useState(false);
   const h = id ? S.hosts.find(x => x.id === id) : undefined;
   if (id && !h) return <NotFound />;
   return (
@@ -107,10 +113,16 @@ export function HostForm({ id }: { id?: number }) {
           <Field id="h-name" label="Nom" hint="Nom dans l’inventaire : lettres, chiffres, point, tiret"><input id="h-name" name="name" required defaultValue={h?.name} placeholder="vps-paris" autoComplete="off" spellCheck={false} aria-describedby="h-name-hint" /></Field>
           <Field id="h-address" label="Adresse"><input id="h-address" name="address" required defaultValue={h?.address} placeholder="203.0.113.10" autoComplete="off" spellCheck={false} /></Field>
           <Field id="h-port" label="Port SSH"><input id="h-port" name="port" type="number" min={1} max={65535} defaultValue={h?.port ?? 22} /></Field>
-          <Field id="h-key" label="Clé privée SSH" hint="Vide : la clé d’OpenOps (voir Environnement)"><input id="h-key" name="key_file" defaultValue={h?.key_file} placeholder="~/.ssh/id_ed25519" autoComplete="off" spellCheck={false} aria-describedby="h-key-hint" /></Field>
+          {pastedKey(h)
+            ? <Field id="h-key" label="Clé privée SSH" hint="Colle une autre clé plus bas pour la remplacer"><>
+                <input type="hidden" name="key_file" value={dropKey ? '' : h!.key_file} />
+                <label className="check"><input id="h-key" type="checkbox" checked={dropKey} onChange={e => setDropKey(e.target.checked)} aria-describedby="h-key-hint" /><span><strong>Clé personnalisée enregistrée</strong><small>cocher pour la retirer et revenir à la clé d’OpenOps</small></span></label>
+              </></Field>
+            : <Field id="h-key" label="Chemin d’une clé sur le serveur" hint="Vide : la clé d’OpenOps (voir Environnement), ou colle une clé plus bas"><input id="h-key" name="key_file" defaultValue={h?.key_file} placeholder="~/.ssh/id_ed25519" autoComplete="off" spellCheck={false} aria-describedby="h-key-hint" /></Field>}
           <Field id="h-user" label="Utilisateur pour le test" hint="Sert au test de connexion. Les playbooks se connectent avec leur propre utilisateur (deploy_user)."><input id="h-user" name="user" defaultValue={h?.user} placeholder="deploy" autoComplete="off" spellCheck={false} aria-describedby="h-user-hint" /></Field>
           <Field id="h-groups" label="Groupes" hint="Séparés par des virgules"><input id="h-groups" name="groups" defaultValue={h?.groups} placeholder="servers" autoComplete="off" spellCheck={false} aria-describedby="h-groups-hint" /></Field>
         </div>
+        <Field id="h-keytext" label="Clé privée SSH personnalisée" hint="Facultatif. Colle le bloc « -----BEGIN … PRIVATE KEY----- » complet, sans phrase de passe. Stockée sur le serveur en 0600, jamais réaffichée. Le premier test avec mot de passe dépose sa clé publique sur l’hôte."><textarea id="h-keytext" name="key_text" wrap="off" spellCheck={false} autoComplete="off" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" aria-describedby="h-keytext-hint" /></Field>
         <Field id="h-vars" label="Variables d’hôte" hint="YAML, comme un fichier host_vars. Prioritaires sur les variables locales du projet."><textarea id="h-vars" name="vars" wrap="off" spellCheck={false} defaultValue={h?.vars} placeholder="ansible_become: true" aria-describedby="h-vars-hint" /></Field>
         <Field id="h-notes" label="Notes"><textarea id="h-notes" name="notes" style={{ font: 'inherit' }} defaultValue={h?.notes} /></Field>
         <div className="actions">
